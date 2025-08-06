@@ -1,0 +1,376 @@
+# -*- coding: utf-8 -*-
+
+import logging
+import json
+import datetime
+import numpy as np
+import pandas as pd
+import os
+from sklearn.preprocessing import LabelEncoder
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.neighbors import KNeighborsRegressor
+
+
+logging.basicConfig(filename='AeroClassifierLog-Test.log', level=logging.WARN)
+logging.getLogger().addHandler(logging.StreamHandler())
+
+AREA = 10.38 # m^2
+
+def to_lower_case(a):
+    if type(a) == str:
+        return a.lower().strip()
+    elif type(a) == list:
+        for i in range(len(a)):
+            a[i] = to_lower_case(a[i])
+        return a
+    elif type(a) == dict:
+        return { to_lower_case(k): to_lower_case(v) for k, v in a.items() }
+    else:
+        return a
+
+class Truck():
+    '''
+    This class is used to define a truck object for predicting aero performance.
+    '''
+
+    def __init__(self,):
+
+        self.encoders = None
+        self.vector = None
+        self.features = {}
+
+        # Create a default truck
+        for feature in FEATURES:
+            self.features[feature] = None
+
+
+    def to_vector(self,):
+        ''' return a vector (array) of the truck configuration to be used
+        with the ML algorithm '''
+
+        vec = [0]*len(self.features.keys())
+
+        for i, feature in enumerate(FEATURES):
+            try:
+                vec[i] = self.encoders[feature].transform([self.features[feature]])[0]
+            except ValueError:
+                # The feature probably has not been seen before.
+                # For example, if there is a tractor chassis that is not
+                # in the training data. Assign a value to the truck vector
+                # that is not any of the existing values.
+                logging.error("value error: {}. Most likely there is a \
+feature with a value that is not in the training data.".format(feature))
+
+                vec[i] = len(self.encoders[feature].classes_) + 1
+
+        self.vector = vec
+
+        return self.vector
+
+
+class AeroClassifier():
+    ''' the random forest ML algorithm for predicting GHG2 bins '''
+
+    def __init__(self,):
+        self.forest = RandomForestRegressor(
+                 n_estimators=400
+                ,max_depth=None
+                ,random_state=0
+                ,oob_score=True
+                ,max_features=None
+                ,bootstrap = True
+            )
+
+        # Add a method to the forest
+        self.forest.predict_proba = self.predict_CdA
+        self.X = None
+        self.y_r = None
+
+        # Use a nearest neighbor model to measure the Manhattan distance of
+        # a point to the nearest neighbor in the training data. Useful for
+        # seeing if an input is "close" to something already in the training
+        # data.
+        self.knr = KNeighborsRegressor(p=1)
+
+    def read_training_data(self, training_data_file):
+        '''
+        Read the training data from Excel spreadsheet
+        '''
+        
+        df = pd.read_excel(training_data_file, sheet_name='CFD Training Data')
+        df['Tractor'] = df['Tractor'].astype('str') # force string type for Tractor column
+        none_columns = ['Side Extenders','Side of Cab Exhaust','Air Cleaner']
+        df[none_columns]=df[none_columns].fillna('None')
+        # convert everything to lower case and strip leading/trailing blank spaces
+        df.columns = map(lambda s:s.lower().strip() if type(s) == str else s, df.columns) # headers
+        df = df.map(lambda s:s.lower().strip() if type(s) == str else s) # elements
+        
+        ##### Drop ROWS #########
+        nConfigs = df.shape[0]
+        
+        # Drop runs with Exclude reason
+        df.drop( df[ pd.notnull(df[to_lower_case('Exclude from training')]) ].index, inplace=True )
+        print("\t > Dropped",nConfigs-df.shape[0],"row(s) with non-empty Exclude field"); nConfigs = df.shape[0]
+        
+        # Drop rows without cd value
+        df.drop( df[ pd.isnull(df[to_lower_case('Cd')]) ].index, inplace=True )
+        print("\t > Dropped",nConfigs-df.shape[0],"row(s) without a Cd value"); nConfigs = df.shape[0]
+        
+        print("\n\t >",nConfigs,"rows remaining for training");
+        
+        if 'run name' in df.columns:
+            with open('../output/run_names.txt', 'w') as f:
+                unique_run_names = df['run name'].unique()
+                for run_name in unique_run_names:
+                    f.write(f"{run_name}\n")
+            print(f"\n\t > Saved unique Run Names to '../output/run_names.txt'")
+
+        ##### Drop COLUMNS #########        
+                    
+        # list of columns that will be used as features
+        active_columns = to_lower_case([
+            'Cd',
+            #'Division',
+            'Tractor', 
+            'Sleeper Length',
+            'Hood', 
+            'Bumper', 
+            'Mirrors', 
+            'Fairings',
+            'Side Extenders',
+            'Side of Cab Exhaust',
+            'Air Cleaner',
+            #'Rear Axle',
+            #'5th Wheel Height', 
+            'Air Dam',
+            'Turning vanes',
+            'Wheel Close-outs', 
+            'Wheel Covers', 
+            'Tandem Fairings',
+            'Lower Fairing Extenders',
+            'Visor',
+            'Hood Mirrors', 
+            'Cab Spot Lamps', 
+            'Upper Side Extender Lamps',
+            'Lower Side Extender Lamps', 
+            'Beacon Lights', 
+            #'Air Horn', # Not enough impact on drag and difficult to map in the sales code lookup table because it only applies to T800 sleepers
+            #'Extended Wheelbase', # not sensitive enough when keeping 43" trailer gap
+            'Fender Flares',
+            'Satellite Receiver'
+        ])
+        
+        # Drop any column that is not in the list of active columns above
+        for col in df.columns:
+            if col not in active_columns:
+                df.drop(col, axis=1, inplace=True)
+        print("\n\t > Using",df.columns.shape[0]-1,"features for training")  # the -1 is to exclude 'Cd' from the reported number of features
+
+        # Calculate CdA column
+        df['cda'] = df['cd']*AREA
+        # Drop Cd column
+        df.drop('cd', axis=1, inplace=True)
+        
+        self.training_data = df
+
+    def get_feature_list(self):
+        '''
+        Populate the list of all features and the options for those categories.
+        This will update the global variable FEATURES.
+        '''
+        global FEATURES
+
+        features = {}
+
+        # For each feature, look at all of the possible distinct values that
+        # feature can take on and add it to a set.
+        for col in self.training_data.columns:
+            if col != 'cda':
+                options = set()
+                for row in self.training_data[col]:
+                    options.add(row)
+    
+                # Now convert the set to a list so we can sort it
+                options = list(options)
+                options.sort()
+    
+                # Add the sorted list of features to the features dictionary
+                features[col] = options
+
+        FEATURES = list(features)
+
+
+    def pre_processing(self):
+        '''
+        Encode categorical features with numbers and define the X,y_r training set.
+        '''
+        
+        # Create label encoders for categorical features
+        self.encoders = {}
+        for feat in FEATURES:
+            self.encoders[feat] = LabelEncoder().fit(
+                self.training_data[feat].astype('str').values.tolist())
+
+            self.training_data[feat] = self.encoders[feat].transform(
+                self.training_data[feat].astype('str').values.tolist())
+
+        self.training_data_hot = self.training_data.copy()
+
+        self.features = self.training_data_hot.drop('cda', axis=1)
+
+        # add an index for referencing later
+        self.features['index'] = self.features.index[:]
+
+        self.X = self.features.values[:,:-1] # :-1 to exclude the index
+        # targets for regression
+        self.y_r = self.training_data_hot.cda.values
+
+
+    def fit(self):
+        ''' train / fit the ML algorithm on the training data. '''
+
+        self.forest.fit(self.X[:,:], self.y_r)
+        self.knr.fit(self.X[:,:], self.y_r)
+
+
+    def predict_CdA(self, truck, proba=False):
+        ''' Given a truck object, return the predicted CdA value for it. If
+        proba is True, each tree in the forest will be used individually, and
+        an array of the individual predictions will be returned. Otherwise,
+        only the forest's ensemble prediction is returned.'''
+
+        if not type(truck) is list:
+            truck = truck.to_vector()
+
+        if proba:
+            predictions = [tree.tree_.predict(
+                    np.array(truck, dtype=np.float32).
+                    reshape((1,-1))
+                    )[0][0] for tree in self.forest.estimators_]
+
+            return predictions
+
+        return self.forest.predict(np.array([truck]))
+
+
+    def find_nearest_neighbor(self, truck):
+        '''
+        Given a truck, find the nearest point in the training data to it.
+        Uses the "Manhattan distance" (1-norm)
+        '''
+
+        if not type(truck) is list:
+            truck = truck.to_vector()
+
+        distance = self.knr.kneighbors(np.array([truck]), n_neighbors=1)
+
+        return distance[0][0][0]
+
+
+    def save_model_as_json(self):
+        ''' save all of the individual trees in the trained algorithm into a
+        json file. Also includes the encoders used for pre-processing'''
+
+        data = {}
+        data['MetaData'] = str(datetime.datetime.today())
+        data['Features'] = FEATURES
+        encoders = {}
+        for key in self.encoders:
+            encoders[key] = self.encoders[key].classes_.tolist()
+
+        data['Encoders'] = encoders
+        data['Forest'] = {}
+
+        for i, tree in enumerate(self.forest.estimators_):
+            tree_num = "Tree {}".format(i)
+            data['Forest'][tree_num] = {
+                'LeftChildren' : [x.item() for x in tree.tree_.children_left],
+                'RightChildren' : [x.item() for x in tree.tree_.children_right],
+                'Feature' : [x.item() for x in tree.tree_.feature],
+                'Threshold' :[x.item() for x in tree.tree_.threshold],
+                'Value' : list(
+                               np.round(
+                                        tree.tree_.value.reshape((1,-1))[0],
+                                        decimals=5
+                                        )
+                               )
+                }
+
+        with open('../output/model-Test.json', 'w') as outfile:
+            json.dump(data, outfile, indent=None)
+
+
+
+if __name__ == '__main__':
+    
+    AC = AeroClassifier()
+    current_dir = os.getcwd()
+    print("Current working directory:", current_dir)
+    AC.read_training_data('../input/CFD_Training_Data_TestT680MLU.xlsx')
+    AC.get_feature_list()
+    AC.pre_processing()
+    AC.fit() # Fit the algorithm to the training data
+
+    # Create an example truck and predict on it
+    t = Truck()
+    t.encoders = AC.encoders
+    t.features = to_lower_case({
+            'Tractor': 'T680 MLU', 
+            'Sleeper Length': '76 in',
+            'Hood': 'Medium', 
+            'Bumper': 'Semi-Aero', 
+            'Mirrors': 'Aero', 
+            'Fairings': 'Partial', 
+            'Side Extenders': '19 in', 
+            'Side of Cab Exhaust': 'None',
+            'Air Cleaner': 'None', 
+            #'Rear Axle':'Tandem',
+            #'5th Wheel Height':'6.75', # make this strings?
+            'Air Dam': 'N',
+            'Turning vanes':'Y',
+            'Wheel Close-outs':'N', 
+            'Wheel Covers':'Y', 
+            'Tandem Fairings':'Y', 
+            'Lower Fairing Extenders':'Y', 
+            'Visor':'N',
+            'Hood Mirrors':'N', 
+            'Cab Spot Lamps':'N', 
+            'Upper Side Extender Lamps':'N',
+            'Lower Side Extender Lamps':'N', 
+            'Beacon Lights':'N', 
+            #'Air Horn':'N',
+            #'Extended Wheelbase',
+            'Fender Flares':'N',
+            'Satellite Receiver':'N'
+        })
+    
+    pred = AC.predict_CdA(t)
+    print("\n   PREDICTION")
+    print(  "   ----------")
+    print("\n   CdA =",round(pred[0],3), "m^2      Cd =",round(pred[0]/AREA,4),"     A =",AREA,"m^2")
+    
+    #### Fairing variations
+    
+#    print('\nFairings          Cd prediction [counts]')
+#    print('----------------------------------------')
+#    for fairings in ['split fender','front only','partial','full','full aero']:
+#        t.features['fairings'] = fairings
+#        
+#        # Predict what bin the example truck should go into
+#        pred = AC.predict_CdA(t)
+#    
+#        print(fairings.ljust(17,' '), int(pred[0]*1000/AREA))
+#    
+#        #print(t.features)
+#        #print('\n')
+
+
+    # Export the random forest algorithm into a .json file
+    AC.save_model_as_json()
+
+    #print(AC.forest.predict(np.array(t.to_vector()).reshape((1,-1))))
+
+    #print("Nearest neighbor is this far away: {}".format(AC.find_nearest_neighbor(t)))
+
+
+

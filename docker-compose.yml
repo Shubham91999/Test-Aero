@@ -1,0 +1,66 @@
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: aeroml-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - PYTHONPATH=/app
+      - MODEL_PATH=/app/model.pkl
+      - ENCODERS_PATH=/app/encoders.pkl
+    volumes:
+      - ./backend:/app
+      - model-data:/app/models
+    networks:
+      - aeroml-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: aeroml-frontend
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - aeroml-network
+    restart: unless-stopped
+    environment:
+      - REACT_APP_API_URL=http://localhost:8000
+
+  # Optional: Add a database for storing predictions
+  # postgres:
+  #   image: postgres:15-alpine
+  #   container_name: aeroml-db
+  #   environment:
+  #     POSTGRES_DB: aeroml
+  #     POSTGRES_USER: aeroml_user
+  #     POSTGRES_PASSWORD: aeroml_password
+  #   volumes:
+  #     - postgres-data:/var/lib/postgresql/data
+  #   networks:
+  #     - aeroml-network
+  #   restart: unless-stopped
+
+volumes:
+  model-data:
+    driver: local
+  # postgres-data:
+  #   driver: local
+
+networks:
+  aeroml-network:
+    driver: bridge 
